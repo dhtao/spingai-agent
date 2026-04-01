@@ -1,0 +1,10 @@
+spring:
+  application:
+    name: spring-ai-study
+  ai:
+    ollama:
+      base-url: http://127.0.0.1:11434
+      chat:
+        model: qwen3.5:2b
+server:
+  port: 9091
