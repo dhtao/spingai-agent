@@ -1,10 +1,48 @@
 spring:
   application:
     name: spring-ai-study
+  servlet:
+    multipart:
+      max-file-size: 200MB
+      max-request-size: 200MB
+      enabled: true
   ai:
-    ollama:
-      base-url: http://127.0.0.1:11434
+#    ollama:
+#      base-url: http://127.0.0.1:11434
+#      chat:
+#        model: qwen3.5:2b
+#      embedding:
+#        model: nomic-embed-text
+    dashscope:
+      api-key: ${DASH_SCOPE_API_KEY}
       chat:
-        model: qwen3.5:2b
+        options:
+          model: qwen-max
+      embedding:
+        options:
+          model: text-embedding-v3
+          # text-type: document  # 使用模型默认值
+          # dimensions: 1024     # 改为模型默认1536维度，与milvus配置保持一致
+    vectorstore:
+      milvus:
+        client:
+          host: localhost
+          port: 19530
+          username: root
+          password: milvus
+        collection-name: vector_store_v2
+        embedding-dimension: 1536  # 改为1536以匹配text-embedding-v3模型输出维度
+  autoconfigure:
+    exclude:
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAudioSpeechAutoConfiguration
+      - com.alibaba.cloud.ai.autoconfigure.dashscope.DashScopeAudioTranscriptionAutoConfiguration
 server:
-  port: 9091
+  port: 8090
+logging:
+  level:
+    org:
+      springframework:
+        ai:
+          chat:
+            client:
+              advisor: debug
