@@ -4,12 +4,13 @@ import cn.gupao.ai.component.LuceneBm25Service;
 import org.apache.pdfbox.io.MemoryUsageSetting;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.text.PDFTextStripper;
-//import org.apache.tika.parser.AutoDetectParser;
-//import org.apache.tika.metadata.Metadata;
-//import org.apache.tika.parser.ParseContext;
-//import org.apache.tika.sax.BodyContentHandler;
+import org.apache.tika.parser.AutoDetectParser;
+import org.apache.tika.metadata.Metadata;
+import org.apache.tika.parser.ParseContext;
+import org.apache.tika.sax.BodyContentHandler;
 import org.springframework.ai.document.Document;
-import org.springframework.ai.transformer.splitter.TokenTextSplitter;
+import cn.gupao.ai.component.SmartTextSplitter;
+import cn.gupao.ai.component.TextCleaner;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
@@ -18,6 +19,7 @@ import org.springframework.web.multipart.MultipartFile;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.util.Set;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -31,18 +33,15 @@ public class PdfParsingService {
     private final VectorStore vectorStore;
     private final LuceneBm25Service luceneBm25Service;
     private final ProgressService progressService;
-    private final TokenTextSplitter textSplitter;
+    private final SmartTextSplitter textSplitter;
+    private final TextCleaner textCleaner;
 
-    public PdfParsingService(VectorStore vectorStore, LuceneBm25Service luceneBm25Service, ProgressService progressService) {
+    public PdfParsingService(VectorStore vectorStore, LuceneBm25Service luceneBm25Service, ProgressService progressService, SmartTextSplitter textSplitter, TextCleaner textCleaner) {
         this.vectorStore = vectorStore;
         this.luceneBm25Service = luceneBm25Service;
         this.progressService = progressService;
-        // 优化分块参数：适合中文的配置（减少块大小，增加重叠）
-        this.textSplitter = new TokenTextSplitter(500,          // maxTokenSize：适合中文的较小块
-            100,          // chunkOverlap：块间重叠保留上下文
-            10, 10000,
-true
-        );
+        this.textSplitter = textSplitter;
+        this.textCleaner = textCleaner;
     }
 
     /**
@@ -201,15 +200,10 @@ true
                 
                 // 清理和规范化文本
                 if (pageText != null) {
-                    // 1. 移除不可见字符和乱码
-                    pageText = pageText.replaceAll("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F]", "");
+                    // 使用文本清洗组件进行深度清洗
+                    pageText = textCleaner.cleanText(pageText);
                     
-                    // 2. 规范化空白字符
-                    pageText = pageText.replaceAll("\\s+", " ")
-                                      .replaceAll("\\n\\s*\\n+", "\n")
-                                      .trim();
-                    
-                    // 3. 尝试修复常见编码问题（GB2312/GBK -> UTF-8转义）
+                    // 尝试修复常见编码问题（GB2312/GBK -> UTF-8转义）
                     if (pageText.contains("�") || pageText.matches(".*[\\x80-\\xFF].*")) {
                         try {
                             // 尝试多种编码转换
@@ -217,6 +211,8 @@ true
                             // 如果转换后乱码减少，使用转换后的文本
                             if (gbkText.chars().filter(ch -> ch == '�').count() < pageText.chars().filter(ch -> ch == '�').count()) {
                                 pageText = gbkText;
+                                // 对转换后的文本再次清洗
+                                pageText = textCleaner.cleanText(pageText);
                             }
                         } catch (Exception e) {
                             // 编码转换失败，保持原样
@@ -287,20 +283,17 @@ true
                 
                 // 清理和规范化文本
                 if (pageText != null) {
-                    // 1. 移除不可见字符和乱码
-                    pageText = pageText.replaceAll("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F]", "");
+                    // 使用文本清洗组件进行深度清洗
+                    pageText = textCleaner.cleanText(pageText);
                     
-                    // 2. 规范化空白字符
-                    pageText = pageText.replaceAll("\\s+", " ")
-                                      .replaceAll("\\n\\s*\\n+", "\n")
-                                      .trim();
-                    
-                    // 3. 尝试修复常见编码问题（GB2312/GBK -> UTF-8转义）
+                    // 尝试修复常见编码问题（GB2312/GBK -> UTF-8转义）
                     if (pageText.contains("�") || pageText.matches(".*[\\x80-\\xFF].*")) {
                         try {
                             String gbkText = new String(pageText.getBytes("ISO-8859-1"), "GBK");
                             if (gbkText.chars().filter(ch -> ch == '�').count() < pageText.chars().filter(ch -> ch == '�').count()) {
                                 pageText = gbkText;
+                                // 对转换后的文本再次清洗
+                                pageText = textCleaner.cleanText(pageText);
                             }
                         } catch (Exception e) {
                             // 编码转换失败，保持原样
@@ -403,7 +396,6 @@ true
      * 使用Tika解析PDF文件（更强大的解析，支持多种编码和格式）
      * 暂未使用，依赖已禁用
      */
-    /*
     private List<Document> parsePdfWithTika(Path pdfFile, String fileName) throws IOException {
         List<Document> documents = new ArrayList<>();
         try (InputStream inputStream = Files.newInputStream(pdfFile)) {
@@ -437,13 +429,13 @@ true
         }
         return documents;
     }
-    */
 
     /**
      * 解析文本内容并存储到向量数据库和BM25索引（支持长文本分块）
      */
     public List<String> parseAndStoreText(String content, String fileName) {
-        // 创建文档
+        // 创建文档前进行数据清洗
+        content = textCleaner.cleanText(content);
         Document document = new Document(content, Map.of(
                 "source", fileName != null ? fileName : "manual_input",
                 "fileType", "text",
@@ -490,6 +482,125 @@ true
                 throw new RuntimeException("BM25同步失败", e);
             }
         }
+    }
+
+    /**
+     * 通用文档解析入口点，支持多种格式（PDF、Word、Excel、PPT、文本等）
+     * 目前支持：pdf, txt, text, md, csv, json, xml, html, htm, 
+     * doc, docx, xls, xlsx, ppt, pptx, odt, rtf
+     * 其他格式将抛出异常
+     */
+    public List<String> parseAndStoreDocument(MultipartFile file) throws IOException {
+        String fileName = file.getOriginalFilename();
+        String extension = getFileExtension(fileName).toLowerCase();
+        
+        // 检查支持的文件格式
+        Set<String> supportedFormats = Set.of("pdf", "txt", "text", "md", "csv", "json", "xml", "html", "htm", 
+                "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "rtf");
+        if (!supportedFormats.contains(extension)) {
+            throw new IOException("不支持的文件格式: " + extension + "。当前支持: " + String.join(", ", supportedFormats));
+        }
+        
+        // 保存临时文件
+        Path tempFile = Files.createTempFile("uploaded-doc-", "." + extension);
+        Files.copy(file.getInputStream(), tempFile, StandardCopyOption.REPLACE_EXISTING);
+
+        try {
+            List<Document> documents;
+            
+            // 根据文件类型选择不同的解析器
+            if (extension.equals("pdf")) {
+                // PDF使用PDFBox（支持分页和进度跟踪）
+                documents = parsePdfWithPdfBox(tempFile, fileName);
+            } else if (Set.of("txt", "text", "md", "csv", "json", "xml", "html", "htm").contains(extension)) {
+                // 纯文本文件直接读取内容
+                String content = Files.readString(tempFile, java.nio.charset.StandardCharsets.UTF_8);
+                // 数据清洗
+                content = textCleaner.cleanText(content);
+                Document document = new Document(content, Map.of(
+                        "source", fileName,
+                        "fileType", extension,
+                        "uploadTime", System.currentTimeMillis()
+                ));
+                documents = List.of(document);
+            } else {
+                // Office文档和其他格式使用Tika解析
+                documents = parseDocumentWithTika(tempFile, fileName);
+            }
+            
+            // 对文档进行分块（如果内容过长）
+            List<Document> splitDocuments = textSplitter.apply(documents);
+            
+            // 添加元数据
+            for (Document doc : splitDocuments) {
+                Map<String, Object> metadata = doc.getMetadata();
+                metadata.put("source", fileName);
+                metadata.put("fileType", extension);
+                metadata.put("uploadTime", System.currentTimeMillis());
+            }
+            
+            // 存储到向量数据库
+            addToVectorStoreInBatches(splitDocuments);
+            // 存储到BM25索引
+            indexToBm25InBatches(splitDocuments);
+            
+            // 返回文档ID列表
+            return splitDocuments.stream()
+                    .map(Document::getId)
+                    .toList();
+        } finally {
+            // 清理临时文件
+            Files.deleteIfExists(tempFile);
+        }
+    }
+
+    /**
+     * 使用Tika解析任意文档格式（Word、Excel、PPT、文本等）
+     */
+    private List<Document> parseDocumentWithTika(Path documentFile, String fileName) throws IOException {
+        List<Document> documents = new ArrayList<>();
+        try (InputStream inputStream = Files.newInputStream(documentFile)) {
+            AutoDetectParser parser = new AutoDetectParser();
+            BodyContentHandler handler = new BodyContentHandler(209715200); // 限制最大200MB字符数
+            Metadata metadata = new Metadata();
+            ParseContext context = new ParseContext();
+            
+            parser.parse(inputStream, handler, metadata, context);
+            String fullText = handler.toString();
+            
+            if (fullText != null && !fullText.trim().isEmpty()) {
+                // 数据清洗
+                fullText = textCleaner.cleanText(fullText);
+                
+                // Tika提取整个文档文本（清洗后）
+                System.out.println("Tika文档提取 - 文件名: " + fileName + ", 清洗后文本长度: " + fullText.length());
+                String preview = fullText.length() > 200 ? fullText.substring(0, 200) + "..." : fullText;
+                System.out.println("预览: " + preview);
+                
+                Document doc = new Document(fullText, Map.of(
+                        "source", fileName,
+                        "fileType", getFileExtension(fileName).toLowerCase(),
+                        "page", -1, // Tika不提供分页信息
+                        "totalPages", -1
+                ));
+                documents.add(doc);
+            } else {
+                System.out.println("Tika文档提取 - 文件名: " + fileName + ", 内容为空");
+            }
+        } catch (Exception e) {
+            throw new IOException("Tika解析文档失败: " + e.getMessage(), e);
+        }
+        return documents;
+    }
+
+    /**
+     * 获取文件扩展名（不带点）
+     */
+    private String getFileExtension(String fileName) {
+        if (fileName == null || !fileName.contains(".")) {
+            return "txt";
+        }
+        return fileName.substring(fileName.lastIndexOf(".") + 1);
     }
 
     

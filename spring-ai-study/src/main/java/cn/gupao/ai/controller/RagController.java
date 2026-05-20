@@ -1,5 +1,6 @@
 package cn.gupao.ai.controller;
 
+import cn.gupao.ai.service.ChatHistoryService;
 import cn.gupao.ai.service.HybridSearchService;
 import cn.gupao.ai.service.PdfParsingService;
 import cn.gupao.ai.service.ProgressService;
@@ -8,12 +9,15 @@ import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.vectorstore.QuestionAnswerAdvisor;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -21,6 +25,7 @@ import reactor.core.publisher.Flux;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -32,28 +37,78 @@ public class RagController {
     private final PdfParsingService pdfParsingService;
     private final HybridSearchService hybridSearchService;
     private final ProgressService progressService;
+    private final ChatHistoryService chatHistoryService;
 
-    private static List<Message> historyMessages = new ArrayList<>();
-    private static final int MAXLENGTH = 10;
+    private static final int MAX_HISTORY_LENGTH = 20;
+    
+    /**
+     * 获取当前用户的会话ID
+     * - 如果用户已认证，使用用户名作为会话ID
+     * - 如果未认证，使用"anonymous"作为会话ID
+     */
+    private String getCurrentUserSessionId() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication != null && authentication.isAuthenticated() && 
+            !"anonymousUser".equals(authentication.getPrincipal())) {
+            return authentication.getName(); // 用户名作为会话ID
+        }
+        return "anonymous"; // 未认证用户的会话ID
+    }
+    
+    /**
+     * 获取当前用户信息（用于前端显示）
+     */
+    private Map<String, Object> getCurrentUserInfo() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        Map<String, Object> userInfo = new HashMap<>();
+        
+        if (authentication != null && authentication.isAuthenticated() && 
+            !"anonymousUser".equals(authentication.getPrincipal())) {
+            userInfo.put("authenticated", true);
+            userInfo.put("username", authentication.getName());
+            userInfo.put("authorities", authentication.getAuthorities().stream()
+                    .map(auth -> auth.getAuthority())
+                    .toList());
+            userInfo.put("roles", authentication.getAuthorities().stream()
+                    .filter(auth -> auth.getAuthority().startsWith("ROLE_"))
+                    .map(auth -> auth.getAuthority().substring(5))
+                    .toList());
+        } else {
+            userInfo.put("authenticated", false);
+            userInfo.put("username", "anonymous");
+        }
+        
+        return userInfo;
+    }
 
     public RagController(VectorStore vectorStore, 
                          ChatClient chatClient,
                          PdfParsingService pdfParsingService,
                          HybridSearchService hybridSearchService,
-                         ProgressService progressService) {
+                         ProgressService progressService,
+                         ChatHistoryService chatHistoryService) {
         this.vectorStore = vectorStore;
         this.chatClient = chatClient;
         this.pdfParsingService = pdfParsingService;
         this.hybridSearchService = hybridSearchService;
         this.progressService = progressService;
+        this.chatHistoryService = chatHistoryService;
     }
 
     @GetMapping(value = "/chat", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public Flux<String> generation(@RequestParam("prompt") String userInput, HttpServletResponse response) {
         response.setCharacterEncoding("UTF-8");
+        
+        String sessionId = getCurrentUserSessionId();
 
-        Flux<String> res = chatClient.prompt()
-                .messages(historyMessages)
+        // 获取上下文消息（历史对话）
+        List<Message> contextMessages = chatHistoryService.getSessionContextMessages(sessionId, MAX_HISTORY_LENGTH);
+        
+        // 收集AI响应内容
+        StringBuilder aiResponseBuilder = new StringBuilder();
+        
+        Flux<String> responseFlux = chatClient.prompt()
+                .messages(contextMessages)
                 .user(userInput)
                 .advisors(QuestionAnswerAdvisor
                         .builder(vectorStore)
@@ -61,13 +116,22 @@ public class RagController {
                         .build()
                 )
                 .stream()
-                .content();
-        historyMessages.add(new UserMessage(userInput));
-        if (historyMessages.size() > MAXLENGTH) {
-            historyMessages = historyMessages.subList(historyMessages.size() - MAXLENGTH, historyMessages.size());
-        }
+                .content()
+                .doOnNext(aiResponseBuilder::append)
+                .doOnComplete(() -> {
+                    // 流完成后，将用户消息和AI消息添加到历史
+                    chatHistoryService.addMessageToSession(sessionId, "user", userInput);
+                    String aiResponse = aiResponseBuilder.toString();
+                    if (!aiResponse.isEmpty()) {
+                        chatHistoryService.addMessageToSession(sessionId, "assistant", aiResponse);
+                    }
+                })
+                .doOnError(e -> {
+                    // 发生错误时，仍然添加用户消息
+                    chatHistoryService.addMessageToSession(sessionId, "user", userInput);
+                });
 
-        return res;
+        return responseFlux;
     }
 
     @GetMapping("/select")
@@ -166,17 +230,67 @@ public class RagController {
 
     @GetMapping("/history")
     public List<String> getHistory() {
-        // 返回最近的用户消息内容
-        return historyMessages.stream()
-                .filter(msg -> msg instanceof UserMessage)
-                .map(Message::getText)
-                .toList();
+        // 返回当前用户会话中的用户消息内容（保持向后兼容）
+        String sessionId = getCurrentUserSessionId();
+        List<cn.gupao.ai.service.ChatHistoryService.ChatMessage> messages = 
+                chatHistoryService.getSession(sessionId).getMessages();
+        List<String> userMessages = new ArrayList<>();
+        for (cn.gupao.ai.service.ChatHistoryService.ChatMessage msg : messages) {
+            if ("user".equals(msg.getRole())) {
+                userMessages.add(msg.getContent());
+            }
+        }
+        return userMessages;
     }
 
     @PostMapping("/clear")
     public ResponseEntity<Map<String, Object>> clearHistory() {
-        historyMessages.clear();
+        String sessionId = getCurrentUserSessionId();
+        chatHistoryService.clearSession(sessionId);
         return ResponseEntity.ok(Map.of("success", true, "message", "聊天历史已清除"));
+    }
+
+    /**
+     * 获取完整的聊天历史（包含角色、内容和时间戳）
+     */
+    @GetMapping("/history/full")
+    public ResponseEntity<Map<String, Object>> getFullHistory() {
+        String sessionId = getCurrentUserSessionId();
+        List<Map<String, Object>> history = chatHistoryService.getSessionHistoryForDisplay(sessionId);
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "history", history,
+                "count", history.size()
+        ));
+    }
+
+    /**
+     * 获取当前上下文消息（用于AI模型输入）
+     */
+    @GetMapping("/history/context")
+    public ResponseEntity<Map<String, Object>> getContextHistory() {
+        String sessionId = getCurrentUserSessionId();
+        List<Message> contextMessages = chatHistoryService.getSessionContextMessages(sessionId, MAX_HISTORY_LENGTH);
+        List<Map<String, Object>> context = new ArrayList<>();
+        for (Message msg : contextMessages) {
+            Map<String, Object> item = new HashMap<>();
+            item.put("role", msg.getMessageType().name().toLowerCase());
+            item.put("content", msg.getText());
+            context.add(item);
+        }
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "context", context,
+                "count", context.size()
+        ));
+    }
+
+    /**
+     * 获取当前用户信息（用于前端显示）
+     */
+    @GetMapping("/user/info")
+    public ResponseEntity<Map<String, Object>> getCurrentUserInfoForReq() {
+        return ResponseEntity.ok(getCurrentUserInfo());
     }
 
     @GetMapping("/count")
@@ -347,6 +461,26 @@ public class RagController {
                    "，乱码率：" + String.format("%.1f%%", avgGarbageRatio * 100);
         } else {
             return "📊 文本质量中等。建议进一步优化PDF解析参数";
+        }
+    }
+
+    /**
+     * 通用文档上传接口，支持多种格式（PDF、Word、Excel、PPT、文本等）
+     */
+    @PostMapping(value = "/uploadDocument", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<Map<String, Object>> uploadDocument(@RequestParam("file") MultipartFile file) {
+        if (file.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "文件不能为空"));
+        }
+        try {
+            List<String> docIds = pdfParsingService.parseAndStoreDocument(file);
+            return ResponseEntity.ok(Map.of("success", true, "message", "文档上传成功", "ids", docIds, "fileName", file.getOriginalFilename()));
+        } catch (IOException e) {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("success", false, "message", "文档解析失败: " + e.getMessage()));
+        } catch (Exception e) {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("success", false, "message", "上传失败: " + e.getMessage()));
         }
     }
 }

@@ -3,11 +3,15 @@ const API_BASE = window.location.origin + '/ai';
 let isStreaming = false;
 let currentStreamController = null;
 let selectedPdfFile = null;
+let selectedOfficeFile = null;
 let currentTaskId = null;
 let progressInterval = null;
 
+// 用户认证
+let currentUser = null;
+
 // 添加全局调试标志
-console.log('App.js loaded successfully - version v4');
+console.log('App.js loaded successfully - version v5 (with auth)');
 
 // DOM 元素
 const docCountEl = document.getElementById('docCount');
@@ -29,11 +33,22 @@ const sendBtn = document.getElementById('sendBtn');
 const streamStatusEl = document.getElementById('streamStatus');
 const apiStatusEl = document.querySelector('#apiStatus .status-indicator');
 
+// 用户认证相关元素
+const userActionsEl = document.getElementById('userActions');
+const userLoggedInEl = document.getElementById('userLoggedIn');
+const currentUserEl = document.getElementById('currentUser');
+const welcomeTextEl = document.getElementById('welcomeText');
+const userMenuBtn = document.getElementById('userMenuBtn');
+const userDropdown = document.getElementById('userDropdown');
+const profileLink = document.getElementById('profileLink');
+const logoutLink = document.getElementById('logoutLink');
+
 // 初始化
 document.addEventListener('DOMContentLoaded', function() {
     console.log('DOMContentLoaded: App initialization started');
     console.log('API_BASE:', API_BASE);
     
+    loadUserInfo(); // 加载用户信息
     loadDocumentCount();
     loadChatHistory();
     checkApiStatus();
@@ -94,18 +109,40 @@ async function loadDocumentCount() {
 // 加载聊天历史
 async function loadChatHistory() {
     try {
-        const response = await fetch(`${API_BASE}/history`);
+        // 首先尝试新的完整历史端点
+        const response = await fetch(`${API_BASE}/history/full`);
         if (response.ok) {
-            const history = await response.json();
-            updateHistoryList(history);
+            const data = await response.json();
+            if (data.success && data.history) {
+                updateHistoryListFull(data.history);
+                return;
+            }
         }
+        // 如果新端点失败，回退到旧端点
+        console.log('完整历史端点不可用，使用旧端点');
+        await loadChatHistoryLegacy();
     } catch (error) {
-        console.error('加载聊天历史失败:', error);
+        console.error('加载完整聊天历史失败:', error);
+        // 回退到旧端点
+        await loadChatHistoryLegacy();
     }
 }
 
-// 更新历史列表
-function updateHistoryList(history) {
+// 加载旧版聊天历史（仅用户消息）
+async function loadChatHistoryLegacy() {
+    try {
+        const response = await fetch(`${API_BASE}/history`);
+        if (response.ok) {
+            const history = await response.json();
+            updateHistoryListLegacy(history);
+        }
+    } catch (error) {
+        console.error('加载旧版聊天历史失败:', error);
+    }
+}
+
+// 更新历史列表（旧版，仅用户消息）
+function updateHistoryListLegacy(history) {
     historyListEl.innerHTML = '';
     
     if (history.length === 0) {
@@ -129,12 +166,62 @@ function updateHistoryList(history) {
     });
 }
 
+// 更新历史列表（完整版，包含所有角色）
+function updateHistoryListFull(history) {
+    historyListEl.innerHTML = '';
+    
+    if (history.length === 0) {
+        historyListEl.innerHTML = '<p class="empty">暂无历史记录</p>';
+        return;
+    }
+    
+    // 只显示最近10条消息
+    const recentHistory = history.slice(-10).reverse();
+    
+    recentHistory.forEach(msg => {
+        const item = document.createElement('div');
+        item.className = `history-item history-role-${msg.role}`;
+        
+        // 创建图标
+        const icon = msg.role === 'user' ? 'fas fa-user' : 
+                     msg.role === 'assistant' ? 'fas fa-robot' : 
+                     'fas fa-cog';
+        
+        // 格式化时间
+        const timestamp = msg.timestamp ? new Date(msg.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : '';
+        
+        // 截取内容预览
+        const content = msg.content || '';
+        const preview = content.length > 40 ? content.substring(0, 40) + '...' : content;
+        
+        item.innerHTML = `
+            <div class="history-item-header">
+                <i class="${icon}"></i>
+                <span class="history-role">${msg.role === 'user' ? '您' : (msg.role === 'assistant' ? 'AI' : '系统')}</span>
+                ${timestamp ? `<span class="history-time">${timestamp}</span>` : ''}
+            </div>
+            <div class="history-content">${escapeHtml(preview)}</div>
+        `;
+        
+        item.title = `${msg.role === 'user' ? '您' : (msg.role === 'assistant' ? 'AI' : '系统')}: ${content}`;
+        item.addEventListener('click', () => {
+            // 如果是用户消息，填充到输入框
+            if (msg.role === 'user') {
+                userInputEl.value = content;
+                userInputEl.focus();
+            }
+        });
+        
+        historyListEl.appendChild(item);
+    });
+}
+
 // 清除历史
 async function clearHistory() {
     if (!confirm('确定要清除聊天历史吗？')) return;
     
     try {
-        const response = await fetch(`${API_BASE}/clear`, {
+        const response = await protectedFetch(`${API_BASE}/clear`, {
             method: 'POST'
         });
         
@@ -161,19 +248,23 @@ function handleFileSelect(e) {
     const fileName = file.name.toLowerCase();
     const isPdfFile = fileName.endsWith('.pdf');
     const allowedTextExtensions = ['.txt', '.text', '.md', '.csv', '.json', '.xml', '.html', '.htm'];
+    const allowedOfficeExtensions = ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.odt', '.rtf'];
     const isTextFile = allowedTextExtensions.some(ext => fileName.endsWith(ext));
+    const isOfficeFile = allowedOfficeExtensions.some(ext => fileName.endsWith(ext));
     
     fileNameEl.textContent = file.name;
     
     if (isPdfFile) {
         // PDF文件：存储文件并提示使用异步上传
         selectedPdfFile = file;
+        selectedOfficeFile = null;
         docContentEl.value = `[PDF文件] ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)\n\n提示：此文件为PDF格式，建议使用"异步上传PDF"按钮进行上传，以避免页面卡顿并获取上传进度。`;
         docContentEl.readOnly = true;
         showNotification(`已选择PDF文件: ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)。建议使用异步上传。`, 'warning');
     } else if (isTextFile) {
         // 文本文件：正常读取
         selectedPdfFile = null;
+        selectedOfficeFile = null;
         docContentEl.readOnly = false;
         
         const reader = new FileReader();
@@ -187,23 +278,25 @@ function handleFileSelect(e) {
             docContentEl.value = '';
         };
         reader.readAsText(file, 'UTF-8');
-    } else {
-        // 其他格式文件
+    } else if (isOfficeFile) {
+        // Office文档：存储文件，提示使用通用上传
         selectedPdfFile = null;
-        docContentEl.value = `[其他格式文件] ${file.name}\n\n注意：当前仅支持文本文件和PDF文件。其他格式可能无法正确解析。`;
+        selectedOfficeFile = file;
+        docContentEl.value = `[Office文档] ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)\n\n提示：此文件为Office格式（Word/Excel/PPT等），可以使用"上传到知识库"按钮进行上传。系统将自动解析文档内容。`;
         docContentEl.readOnly = true;
-        showNotification('建议上传文本文件 (.txt, .md, .csv, .json 等) 或 PDF 文件。其他格式可能无法正确解析。', 'warning');
+        showNotification(`已选择Office文档: ${file.name}。可以使用"上传到知识库"按钮上传。`, 'info');
+    } else {
+        // 其他格式文件（可能不支持）
+        selectedPdfFile = null;
+        selectedOfficeFile = null;
+        docContentEl.value = `[其他格式文件] ${file.name}\n\n注意：当前支持PDF、文本文件以及Office文档（Word、Excel、PPT等）。其他格式可能无法正确解析。`;
+        docContentEl.readOnly = true;
+        showNotification('建议上传文本文件、PDF文件或Office文档（.doc, .docx, .xls, .xlsx, .ppt, .pptx, .odt, .rtf）。', 'warning');
     }
 }
 
 // 上传文档
 async function uploadDocument() {
-    const content = docContentEl.value.trim();
-    if (!content) {
-        showNotification('请输入或选择文件内容', 'error', uploadResultEl);
-        return;
-    }
-    
     // 检查是否为PDF文件（提示使用异步上传）
     if (selectedPdfFile) {
         showNotification('检测到PDF文件，建议使用"异步上传PDF"按钮，以获得更好的上传体验和进度跟踪。', 'warning', uploadResultEl);
@@ -213,6 +306,56 @@ async function uploadDocument() {
         setTimeout(() => {
             uploadPdfBtn.style.boxShadow = '';
         }, 3000);
+        return;
+    }
+    
+    // 检查是否为Office文档
+    if (selectedOfficeFile) {
+        const file = selectedOfficeFile;
+        // 检查文件大小（限制200MB）
+        const maxSize = 200 * 1024 * 1024;
+        if (file.size > maxSize) {
+            showNotification(`文件大小超过限制 (${(file.size / 1024 / 1024).toFixed(2)} MB > 200 MB)。请压缩或分割文件。`, 'error', uploadResultEl);
+            return;
+        }
+        
+        uploadBtn.disabled = true;
+        uploadBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 上传中...';
+        
+        try {
+            const formData = new FormData();
+            formData.append('file', file);
+            
+            const response = await protectedFetch(`${API_BASE}/uploadDocument`, {
+                method: 'POST',
+                body: formData
+            });
+            
+            const data = await response.json();
+            
+            if (data.success) {
+                showNotification('Office文档上传成功！', 'success', uploadResultEl);
+                docContentEl.value = '';
+                fileInputEl.value = '';
+                fileNameEl.textContent = '未选择文件';
+                selectedOfficeFile = null;
+                loadDocumentCount();
+            } else {
+                throw new Error(data.message || '上传失败');
+            }
+        } catch (error) {
+            showNotification('Office文档上传失败: ' + error.message, 'error', uploadResultEl);
+        } finally {
+            uploadBtn.disabled = false;
+            uploadBtn.innerHTML = '<i class="fas fa-cloud-upload-alt"></i> 上传到知识库';
+        }
+        return;
+    }
+    
+    // 否则，处理文本内容上传
+    const content = docContentEl.value.trim();
+    if (!content) {
+        showNotification('请输入或选择文件内容', 'error', uploadResultEl);
         return;
     }
     
@@ -226,7 +369,7 @@ async function uploadDocument() {
     uploadBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 上传中...';
     
     try {
-        const response = await fetch(`${API_BASE}/upload`, {
+        const response = await protectedFetch(`${API_BASE}/upload`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
@@ -573,8 +716,18 @@ function renderMarkdown(text) {
         return escapeHtml(text);
     }
     try {
-        // 使用marked解析Markdown
-        const rawHtml = marked.parse(text);
+        // 使用marked解析Markdown（启用GFM和智能标点）
+        const options = {
+            gfm: true,
+            breaks: true,
+            headerIds: true,
+            mangle: false,
+            sanitize: false, // 我们会用DOMPurify进行净化
+            smartLists: true,
+            smartypants: true,
+            xhtml: false
+        };
+        const rawHtml = marked.parse(text, options);
         // 使用DOMPurify净化HTML
         const cleanHtml = DOMPurify.sanitize(rawHtml);
         return cleanHtml;
@@ -616,7 +769,7 @@ async function uploadPdfDocumentAsync() {
         const uploadStartSize = 0;
         
         // 发送异步上传请求
-        const response = await fetch(`${API_BASE}/uploadPdfAsync`, {
+        const response = await protectedFetch(`${API_BASE}/uploadPdfAsync`, {
             method: 'POST',
             body: formData
         });
@@ -770,7 +923,7 @@ function startProgressPolling(taskId, filename, startTime, fileSize) {
 // 检查进度
 async function checkProgress(taskId, filename, uploadPdfBtn) {
     try {
-        const response = await fetch(`${API_BASE}/task/progress/${taskId}`);
+        const response = await protectedFetch(`${API_BASE}/task/progress/${taskId}`);
         if (!response.ok) {
             throw new Error('进度查询失败');
         }
@@ -841,3 +994,255 @@ function calculateUploadSpeed(currentSize, startTime) {
 
 // 页面卸载时中止流
 window.addEventListener('beforeunload', abortCurrentStream);
+
+// ==================== 用户认证功能 ====================
+
+/**
+ * 加载当前用户信息
+ */
+async function loadUserInfo() {
+    try {
+        const response = await fetch(`${API_BASE}/user/info`);
+        if (response.ok) {
+            const userInfo = await response.json();
+            currentUser = userInfo;
+            updateUserUI(userInfo);
+            
+            // 设置事件监听器（确保DOM已加载）
+            setupUserEventListeners();
+            
+            console.log('用户信息加载成功:', userInfo);
+        } else {
+            console.error('用户信息加载失败:', response.status);
+            updateUserUI({ authenticated: false, username: 'anonymous' });
+        }
+    } catch (error) {
+        console.error('用户信息加载异常:', error);
+        updateUserUI({ authenticated: false, username: 'anonymous' });
+    }
+}
+
+/**
+ * 更新用户界面
+ */
+function updateUserUI(userInfo) {
+    if (!userActionsEl || !userLoggedInEl || !currentUserEl) {
+        console.warn('用户界面元素未找到，跳过UI更新');
+        return;
+    }
+    
+    if (userInfo.authenticated) {
+        // 用户已登录
+        userActionsEl.style.display = 'none';
+        userLoggedInEl.style.display = 'flex';
+        
+        currentUserEl.textContent = userInfo.username;
+        
+        // 根据角色调整欢迎词
+        const roles = userInfo.roles || [];
+        if (roles.includes('ADMIN')) {
+            welcomeTextEl.textContent = '管理员，';
+            currentUserEl.className = 'user-name admin';
+        } else {
+            welcomeTextEl.textContent = '欢迎，';
+            currentUserEl.className = 'user-name';
+        }
+        
+        // 启用所有需要认证的功能
+        enableAuthFeatures(true);
+        
+        console.log(`用户 ${userInfo.username} 已登录，角色: ${roles.join(', ')}`);
+    } else {
+        // 用户未登录
+        userActionsEl.style.display = 'block';
+        userLoggedInEl.style.display = 'none';
+        
+        // 禁用需要认证的功能并显示提示
+        enableAuthFeatures(false);
+        
+        // 显示未登录提示
+        showNotification('请先登录以使用上传、清除历史等高级功能', 'info');
+        
+        console.log('用户未登录');
+    }
+}
+
+/**
+ * 启用或禁用需要认证的功能
+ * @param {boolean} enabled - 是否启用
+ */
+function enableAuthFeatures(enabled) {
+    // 上传相关按钮
+    const uploadButtons = [
+        uploadBtn,
+        uploadPdfBtn
+    ];
+    
+    uploadButtons.forEach(button => {
+        if (button) {
+            if (!enabled) {
+                button.disabled = true;
+                button.title = '请先登录以使用此功能';
+                button.classList.add('disabled-auth');
+            } else {
+                button.disabled = false;
+                button.title = '';
+                button.classList.remove('disabled-auth');
+            }
+        }
+    });
+    
+    // 清除历史按钮
+    if (clearHistoryBtn) {
+        if (!enabled) {
+            clearHistoryBtn.disabled = true;
+            clearHistoryBtn.title = '请先登录以使用此功能';
+            clearHistoryBtn.classList.add('disabled-auth');
+        } else {
+            clearHistoryBtn.disabled = false;
+            clearHistoryBtn.title = '';
+            clearHistoryBtn.classList.remove('disabled-auth');
+        }
+    }
+    
+    // 文件输入
+    if (fileInputEl) {
+        fileInputEl.disabled = !enabled;
+        if (!enabled) {
+            fileInputEl.title = '请先登录以上传文件';
+        } else {
+            fileInputEl.title = '';
+        }
+    }
+    
+    // 文档内容输入区域
+    if (docContentEl) {
+        if (!enabled) {
+            // 如果用户未登录，显示提示信息
+            if (docContentEl.value.trim() === '') {
+                docContentEl.value = '请先登录以使用文档上传功能。\n登录后您可以：\n1. 上传文本内容\n2. 上传PDF文档\n3. 上传Office文档\n4. 管理您的个人聊天历史';
+                docContentEl.readOnly = true;
+                docContentEl.classList.add('disabled-auth-textarea');
+            }
+        } else {
+            // 用户已登录，如果显示的是提示信息则清除
+            if (docContentEl.value.includes('请先登录以使用文档上传功能')) {
+                docContentEl.value = '';
+            }
+            docContentEl.readOnly = false;
+            docContentEl.classList.remove('disabled-auth-textarea');
+        }
+    }
+}
+
+/**
+ * 设置用户事件监听器
+ */
+function setupUserEventListeners() {
+    // 登出链接
+    if (logoutLink) {
+        logoutLink.addEventListener('click', function(e) {
+            e.preventDefault();
+            handleLogout();
+        });
+    }
+    
+    // 个人信息链接
+    if (profileLink) {
+        profileLink.addEventListener('click', function(e) {
+            e.preventDefault();
+            showNotification('个人信息功能开发中...', 'info');
+        });
+    }
+    
+    // 用户菜单按钮点击事件
+    if (userMenuBtn) {
+        userMenuBtn.addEventListener('click', function(e) {
+            e.stopPropagation();
+            userDropdown.style.display = userDropdown.style.display === 'block' ? 'none' : 'block';
+        });
+    }
+    
+    // 点击页面其他地方关闭下拉菜单
+    document.addEventListener('click', function() {
+        if (userDropdown) {
+            userDropdown.style.display = 'none';
+        }
+    });
+}
+
+/**
+ * 处理用户登出
+ */
+async function handleLogout() {
+    if (!confirm('确定要退出登录吗？')) return;
+    
+    try {
+        // Spring Security 的默认登出端点是 /logout
+        const response = await fetch('/logout', {
+            method: 'POST',
+            headers: {
+                'X-Requested-With': 'XMLHttpRequest'
+            }
+        });
+        
+        if (response.ok) {
+            // 登出成功，刷新页面
+            showNotification('退出登录成功', 'success');
+            setTimeout(() => {
+                window.location.href = '/login?logout';
+            }, 1000);
+        } else {
+            // 如果POST失败，尝试GET方式（某些配置可能使用GET登出）
+            const getResponse = await fetch('/logout');
+            if (getResponse.ok) {
+                showNotification('退出登录成功', 'success');
+                setTimeout(() => {
+                    window.location.href = '/login?logout';
+                }, 1000);
+            } else {
+                throw new Error('登出失败');
+            }
+        }
+    } catch (error) {
+        console.error('登出失败:', error);
+        showNotification('登出失败: ' + error.message, 'error');
+    }
+}
+
+/**
+ * 检查用户是否有权限访问特定功能
+ * @param {string} requiredRole 需要的角色（USER, ADMIN等）
+ * @returns {boolean} 是否有权限
+ */
+function hasPermission(requiredRole) {
+    if (!currentUser || !currentUser.authenticated) {
+        return false;
+    }
+    
+    const roles = currentUser.roles || [];
+    return roles.includes(requiredRole);
+}
+
+/**
+ * 保护API调用（添加认证错误处理）
+ */
+async function protectedFetch(url, options = {}) {
+    const response = await fetch(url, options);
+    
+    if (response.status === 401 || response.status === 403) {
+        // 认证失败，显示登录提示
+        showNotification('请先登录以使用此功能', 'error');
+        
+        // 如果是401未认证，跳转到登录页面
+        if (response.status === 401) {
+            setTimeout(() => {
+                window.location.href = '/login';
+            }, 1500);
+        }
+        
+        throw new Error('认证失败');
+    }
+    
+    return response;
+}
